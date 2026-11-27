@@ -154,6 +154,7 @@ GET /mcp
 - `get_func_by_addr`: 获取某个地址所属的函数信息
 - `decompile`: 反编译函数
 - `disasm`: 反汇编函数
+- `pseudocode_to_assembly`: 实现decompile行号对应的汇编地址和上下2条汇编指令.
 
 #### 交叉引用
 - `xrefs_to_addr`: 获取地址的交叉引用
