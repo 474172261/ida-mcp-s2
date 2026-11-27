@@ -1,5 +1,6 @@
 import idapro
 import ida_typeinf
+from itertools import islice
 import string
 import ida_nalt
 import idc
@@ -82,15 +83,13 @@ def format_struct(obj, indent=0):
             return "{}"
             
         lines.append("{\n")
-        items = list(data.items())
-        for i, (k, v) in enumerate(items):
-            if i >= limit:
-                lines.append(f"{next_space}... (truncated)\n")
-                break
+        for i, (k, v) in enumerate(islice(data.items(), limit)):
             # 拼接 Key 并递归获取 Value 的字符串
             val_str = format_struct(v, indent + 1)
-            comma = "," if i < len(items) - 1 else ""
+            comma = "," if i < len(data) - 1 else ""
             lines.append(f"{next_space}'{k}': {val_str}{comma}\n")
+        if len(data) > limit:
+            lines.append(f"{next_space}... (truncated)\n")
         lines.append(f"{space}}}")
 
     # 2. 处理 列表/元组/集合
@@ -99,14 +98,12 @@ def format_struct(obj, indent=0):
             return "[]"
             
         lines.append("[\n")
-        obj_list = list(obj)
-        for i, item in enumerate(obj_list):
-            if i >= limit:
-                lines.append(f"{next_space}... (truncated)\n")
-                break
+        for i, item in enumerate(islice(obj, limit)):
             val_str = format_struct(item, indent + 1)
-            comma = "," if i < len(obj_list) - 1 else ""
+            comma = "," if i < len(obj) - 1 else ""
             lines.append(f"{next_space}{val_str}{comma}\n")
+        if len(obj) > limit:
+            lines.append(f"{next_space}... (truncated)\n")
         lines.append(f"{space}]")
 
     # 3. 处理 基础类型

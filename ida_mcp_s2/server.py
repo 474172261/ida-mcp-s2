@@ -269,17 +269,15 @@ def _ida_worker(
                 handler = getattr(ida_funcs, method, None)
                 if handler:
                     try:
-                        result = handler(params)
-                        response = {"success": True, "data": result}
+                        response = {"success": True, "data": handler(params)}
                     except Exception as e:
-                        import traceback
-                        error_info = traceback.format_exc()
-                        logger.error(f"Error in {method}: {error_info}")
+                        logger.exception("Error in %s", method)
                         response = {"success": False, "error": str(e)}
                 else:
                     response = {"success": False, "error": f"Unknown method: {method}"}
 
                 _send_message(rpc_sock, response)
+                del request, params, response
 
             except Exception as e:
                 logger.error(f"Error in worker loop: {e}")
@@ -360,12 +358,13 @@ def _call_ida_method(session_id: str, method: str, params: List) -> Any:
         return {"error": "Session not found"}
 
     logger = get_logger(g_parent_name)
-    logger.debug("call ida function: " + method + " " + str(params))
+    logger.debug("call ida function: %s %s", method, params)
     result = session.call(method, params)
     if result.get("success"):
-        logger.debug("call ida function result: ")
-        logger.debug(format_struct(result.get("data")))
-        return result.get("data")
+        data = result.get("data")
+        if logger.isEnabledFor(logging.DEBUG):
+            logger.debug("call ida function result:\n%s", format_struct(data))
+        return data
     else:
         raise ValueError(result.get("error", "Unknown error"))
 
@@ -424,16 +423,6 @@ def open_database(name: str) -> Dict[str, Any]:
     if "/" in name or "\\" in name or ".." in name:
         raise ValueError("Invalid database name")
 
-    with session_lock:
-        for session_id, session in sessions.items():
-            if Path(session.db_path).name == name:
-                logger.info(f"already opened {name}")
-                return  {
-                    "session_id": session_id,
-                    "database": Path(session.db_path).name,
-                    "path": session.db_path,
-                }
-
     # Check if database exists
     db_path = db_dir / name
     if not db_path.exists():
@@ -447,19 +436,29 @@ def open_database(name: str) -> Dict[str, Any]:
     if not db_path.exists():
         raise ValueError(f"Database not found: {name}")
 
-    # Create new session
-    session_id = get_session_id()
-    try:
-        session = IDASession(session_id, str(db_path))
-        with session_lock:
-            sessions[session_id] = session
+    db_path = db_path.resolve()
+    db_key = os.path.normcase(str(db_path))
+    with session_lock:
+        for session_id, session in sessions.items():
+            if os.path.normcase(session.db_path) == db_key:
+                logger.info(f"already opened {db_path.name}")
+                return {
+                    "session_id": session_id,
+                    "database": db_path.name,
+                    "path": session.db_path,
+                }
 
-        return {
-            "session_id": session_id,
-            "database": str(db_path.name),
-        }
-    except Exception as e:
-        raise ValueError(f"Failed to open database: {e}")
+        session_id = get_session_id()
+        try:
+            session = IDASession(session_id, str(db_path))
+            sessions[session_id] = session
+        except Exception as e:
+            raise ValueError(f"Failed to open database: {e}") from e
+
+    return {
+        "session_id": session_id,
+        "database": db_path.name,
+    }
 
 
 @mcp.tool()
