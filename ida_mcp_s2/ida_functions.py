@@ -20,6 +20,7 @@ import re
 import ida_typeinf
 import ida_strlist
 import ast
+from difflib import SequenceMatcher
 import io
 import sys
 from pathlib import Path
@@ -306,14 +307,17 @@ def decompile(addr: str, offset: int = 0, limit: int = 0) -> Dict:
             
         has_more = True
 
-    code_segment = full_code[offset : end_pos]
+    first_line = full_code.count("\n", 0, offset) + 1
+    numbered_lines = []
+    for line_number, line in enumerate(full_code[offset:end_pos].splitlines(keepends=True), first_line):
+        numbered_lines.append(f"{line_number}: {line}")
 
     # 5. 执行辅助操作并返回
     add_struct_xrefs(cfunc)
     return {
         'func_name': get_readble_name(this_func.start_ea),
         'addr': hex(this_func.start_ea),
-        'code': code_segment,
+        'code': "".join(numbered_lines),
         'offset': offset,
         'limit': limit if limit else 'all',
         'has_more': has_more,
@@ -341,7 +345,7 @@ def disasm(addr: str, offset: int = 0, limit: int = 0) -> Dict:
 
             # 分页逻辑
             if found_count >= offset:
-                if limit and (len(lines) < limit):
+                if limit == 0 or len(lines) < limit:
                     lines.append(f"{hex(curr_addr)}: {disasm_text}")
                 else:
                     has_more = True
@@ -379,6 +383,115 @@ def disasm(addr: str, offset: int = 0, limit: int = 0) -> Dict:
             "next_addr": hex(curr_addr) if len(lines) == limit else None,
             "msg": "Address is not in a function, showing 10 raw instructions."
         }
+
+
+def _function_instruction(func, ea: int) -> int:
+    if ea != ida_idaapi.BADADDR:
+        ea = ida_bytes.get_item_head(ea)
+        if ida_funcs.func_contains(func, ea) and ida_bytes.is_code(ida_bytes.get_flags(ea)):
+            return ea
+    return ida_idaapi.BADADDR
+
+
+def _cursor_item_instruction(cfunc, func, item) -> int:
+    ea = _function_instruction(func, item.get_ea())
+    if ea != ida_idaapi.BADADDR or not item.is_citem():
+        return ea
+
+    parent = cfunc.body.find_parent_of(item.it)
+    while parent is not None and parent.op != ida_hexrays.cit_block:
+        ea = _function_instruction(func, parent.ea)
+        if ea != ida_idaapi.BADADDR:
+            return ea
+        parent = cfunc.body.find_parent_of(parent)
+    return ida_idaapi.BADADDR
+
+
+def _pseudocode_cursor_address(cfunc, func, line_number: int) -> int:
+    printed_lines = [line.rstrip() for line in str(cfunc).splitlines()]
+    if not 1 <= line_number <= len(printed_lines):
+        raise ValueError(f"Pseudocode line must be between 1 and {len(printed_lines)}")
+
+    printed_index = line_number - 1
+    if not printed_lines[printed_index]:
+        raise ValueError(f"Pseudocode line {line_number} is blank")
+
+    tagged_lines = [line.line for line in cfunc.get_pseudocode()]
+    view_lines = [ida_lines.tag_remove(line).rstrip() for line in tagged_lines]
+    view_index = printed_index
+    if printed_lines != view_lines:
+        # The view can add lines that aren't in the text returned by decompile.
+        matcher = SequenceMatcher(None, printed_lines, view_lines, autojunk=False)
+        for printed_start, view_start, count in matcher.get_matching_blocks():
+            if printed_start <= printed_index < printed_start + count:
+                view_index = view_start + printed_index - printed_start
+                break
+        else:
+            raise ValueError(f"Pseudocode line {line_number} has no matching Hex-Rays view line")
+
+    text = view_lines[view_index]
+    tagged_line = tagged_lines[view_index]
+    is_body = view_index >= cfunc.hdrlines
+    column = len(text) - len(text.lstrip())
+    head = ida_hexrays.ctree_item_t()
+    current = ida_hexrays.ctree_item_t()
+    tail = ida_hexrays.ctree_item_t()
+    cfunc.get_line_item(tagged_line, column, is_body, head, current, tail)
+    for item in (current, head, tail):
+        ea = _cursor_item_instruction(cfunc, func, item)
+        if ea != ida_idaapi.BADADDR:
+            return ea
+
+    # Some lines only resolve to an instruction with the cursor inside a token.
+    for column in range(column + 1, len(text)):
+        if text[column].isspace():
+            continue
+        current = ida_hexrays.ctree_item_t()
+        if cfunc.get_line_item(tagged_line, column, is_body, None, current, None):
+            ea = _cursor_item_instruction(cfunc, func, current)
+            if ea != ida_idaapi.BADADDR:
+                return ea
+
+    raise ValueError(
+        f"Pseudocode line {line_number} has no corresponding instruction: {text.strip()}"
+    )
+
+
+def _neighboring_instructions(ea, bound, step):
+    addresses = []
+    while len(addresses) < 2:
+        ea = step(ea, bound)
+        if ea == ida_idaapi.BADADDR:
+            break
+        if ida_bytes.is_code(ida_bytes.get_flags(ea)):
+            addresses.append(ea)
+    return addresses
+
+
+def pseudocode_to_assembly(addr: str, line_number: int) -> Dict:
+    """Return the assembly at a pseudocode line and up to two instructions on either side."""
+    ea = int(addr, 0)
+    func = ida_funcs.get_func(ea)
+    if not func:
+        raise ValueError(f"No function found at {hex(ea)}")
+
+    cfunc = ida_hexrays.decompile(func)
+    if not cfunc:
+        raise ValueError(f"Failed to decompile function at {hex(func.start_ea)}")
+
+    target = _pseudocode_cursor_address(cfunc, func, line_number)
+    segment = ida_segment.getseg(target)
+    if not segment:
+        raise ValueError(f"No segment found at {hex(target)}")
+    before = _neighboring_instructions(target, segment.start_ea, ida_bytes.prev_head)
+    after = _neighboring_instructions(target, segment.end_ea, ida_bytes.next_head)
+    lines = []
+    for instruction in before[::-1] + [target] + after:
+        text = idc.generate_disasm_line(instruction, ida_lines.GENDSM_REMOVE_TAGS)
+        if not text:
+            raise ValueError(f"Failed to render instruction at {hex(instruction)}")
+        lines.append(f"{hex(instruction)}: {text}")
+    return {"addr": hex(target), "codes": "\n".join(lines)}
 
 
 def xrefs_to_addr(addrs: Union[str, List[str]]) -> List[Dict]:
@@ -1367,6 +1480,10 @@ class IDAFunctions:
         if result.get("type") == "function":
             self.viewed_function_recorder.record("disasm", result.get("func_name"))
         return {"result": result}
+
+    def pseudocode_to_assembly(self, params: List) -> Dict:
+        addr, line_number = params
+        return pseudocode_to_assembly(addr, line_number)
 
     def save_viewed_functions(self, params: List) -> Dict:
         restart_record = params[0] if params else False

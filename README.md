@@ -333,7 +333,9 @@ Worker: Exit
 
 ### 数据持久化
 
-默认情况下，工作进程会在退出时撤销所有对数据库的修改（通过IDA的undo功能）。如默认需保存修改，可以在启动server时添加`--save_change` 参数。如果只是临时想保存修改，在AI的对话窗口主动要求 “调用reload_database(save_changes = True)接口“，那么改动就会被保存，worker会重新启动并保持session_id不变。
+默认关闭数据库时丢弃本次会话的未保存修改。启动服务时传入 `--save_change` 可以把默认行为改为保存。调用 `close_database` 或 `reload_database` 时，可用 `save_changes=True` 或 `False` 覆盖该默认值。
+
+返回结果中的 `saved: true` 表示 IDA 的保存接口已确认成功，`saved: false` 表示此次关闭未保存。显式请求保存失败时，工具会返回错误并保留原会话，方便重试。如果父进程被强制结束，worker 会沿用启动时的设置关闭数据库，保存成功时会记录 `Database saved`。
 
 ## 应用
 如果是逆向，可以考虑如下提示词：

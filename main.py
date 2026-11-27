@@ -7,6 +7,7 @@ import argparse
 import sys
 import signal
 import os
+import socket
 from pathlib import Path
 
 # Add parent directory to path for imports
@@ -79,5 +80,21 @@ def main():
         sys.exit(1)
 
 
+def worker_main(args):
+    from ida_mcp_s2.server import _ida_worker
+
+    db_path, session_id, persist_changes, debug_enabled = args[:4]
+    if os.name == "nt":
+        with sys.stdin.buffer as startup_pipe:
+            rpc_sock = socket.fromshare(startup_pipe.read())
+    else:
+        rpc_sock = socket.socket(fileno=int(args[4]))
+
+    _ida_worker(rpc_sock, db_path, persist_changes == "1", session_id, debug_enabled == "1")
+
+
 if __name__ == "__main__":
-    main()
+    if sys.argv[1:2] == ["--worker"]:
+        worker_main(sys.argv[2:])
+    else:
+        main()
